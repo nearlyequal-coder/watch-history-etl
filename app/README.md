@@ -51,9 +51,15 @@ Google Takeout から書き出した YouTube / YouTube Music のファイルを�
 パーサーと突合ロジックのテストが `test/test.js` に、ZIP読み込みのテストが `test/test-zip.js` にあります。どちらも合成サンプルデータだけを使います。
 
 ```
+node test/run-all.js          # フィクスチャ生成を含めて全テストを一括実行
+```
+
+個別に実行する場合:
+
+```
 node test/test.js
-node test/make-fixture.js   # ZIPフィクスチャ（test/fixtures/sample-takeout.zip）の生成
-node test/test-zip.js
+node test/make-fixture.js     # ZIPフィクスチャ（test/fixtures/sample-takeout.zip）の生成
+node test/test-zip.js         # フィクスチャ未生成時は自動生成して実行
 ```
 
 ## 注記
