@@ -41,7 +41,7 @@ Google Takeout のプレイリストCSVには動画IDと追加日時しか含ま
 - **視聴履歴**: `watch-history.json`、または視聴履歴 HTML（例: `再生履歴.html`）
 - **プレイリスト CSV**: 後で見る、高評価、各カスタムプレイリストの CSV（11文字の動画ID列と追加日時列を内容から推定）
 - **ライブラリ CSV**: `Music library songs.csv`（存在する場合）
-- **Google Takeout の ZIP ファイル**: 上記を含む `.zip` ファイル（対象拡張子 `.json` / `.csv` / `.html` / `.htm` のみ展開。対応圧縮方式は stored / deflate、展開後サイズ上限は1件あたり256MB、1回の選択で合計512MB）
+- **Google Takeout の ZIP ファイル**: 上記を含む `.zip` ファイル（`File.slice()` で末尾の EOCD・セントラルディレクトリと対象拡張子 `.json` / `.csv` / `.html` / `.htm` の範囲だけを部分読み込み・展開し、動画等の対象外エントリのデータ範囲は読み込みません。対応圧縮方式は stored / deflate、展開後サイズ上限は1件あたり256MB、1回の選択で合計512MB）
 
 ### 出力
 

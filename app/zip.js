@@ -49,39 +49,104 @@
     return parts.join('/') || '(名称なし)';
   }
 
+  var EOCD_MIN_SIZE = 22;
+  var EOCD_MAX_COMMENT = 65535;
+  var MAX_CENTRAL_DIR_BYTES = MAX_ENTRY_UNCOMPRESSED; // guard against corrupt huge CD size
+
+  function toUint8Array(buf) {
+    if (buf instanceof Uint8Array) return buf;
+    return new Uint8Array(buf);
+  }
+
+  function createBufferSource(buffer) {
+    var bytes = toUint8Array(buffer);
+    return {
+      size: bytes.byteLength,
+      read: function (offset, length) {
+        return bytes.subarray(offset, offset + length);
+      }
+    };
+  }
+
+  function createBlobSource(blob) {
+    if (!blob || typeof blob.size !== 'number' || typeof blob.slice !== 'function') {
+      throw new Error('Blob/Fileソースが不正です');
+    }
+    return {
+      size: blob.size,
+      read: function (offset, length) {
+        return blob.slice(offset, offset + length).arrayBuffer().then(function (buf) {
+          return new Uint8Array(buf);
+        });
+      }
+    };
+  }
+
+  function validateSource(source) {
+    if (!source || typeof source.size !== 'number' || !isFinite(source.size) || source.size < 0 ||
+        typeof source.read !== 'function') {
+      throw new Error('ZIP読み込みソースが不正です');
+    }
+  }
+
+  function readSlice(source, offset, length) {
+    if (offset < 0 || length < 0 || offset + length > source.size) {
+      return Promise.reject(new Error('ZIPの読み込み範囲がファイルサイズを超えています'));
+    }
+    if (length === 0) return Promise.resolve(new Uint8Array(0));
+    return Promise.resolve()
+      .then(function () { return source.read(offset, length); })
+      .then(function (chunk) {
+        var bytes = toUint8Array(chunk);
+        if (bytes.byteLength < length) {
+          throw new Error('ZIPの読み込みが途中で終了しました');
+        }
+        return bytes.byteLength === length ? bytes : bytes.subarray(0, length);
+      });
+  }
+
   function findEndOfCentralDirectory(view) {
     var len = view.byteLength;
-    var min = Math.max(0, len - 22 - 65535);
-    for (var i = len - 22; i >= min; i--) {
+    var min = Math.max(0, len - EOCD_MIN_SIZE - EOCD_MAX_COMMENT);
+    for (var i = len - EOCD_MIN_SIZE; i >= min; i--) {
       if (view.getUint32(i, true) === 0x06054b50) {
         var commentLen = view.getUint16(i + 20, true);
-        if (i + 22 + commentLen === len) return i;
+        if (i + EOCD_MIN_SIZE + commentLen === len) return i;
       }
     }
     return -1;
   }
 
-  // List entries from the central directory of a ZIP held in an ArrayBuffer
-  // (or Uint8Array / Buffer). Returns [{name, method, flags, compressedSize,
-  // uncompressedSize, localHeaderOffset, isDirectory, zip64, encrypted}].
-  function listEntries(buffer) {
-    var bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  function parseEOCD(tailBytes, tailOffset, totalSize) {
+    var view = new DataView(tailBytes.buffer, tailBytes.byteOffset, tailBytes.byteLength);
     var eocd = findEndOfCentralDirectory(view);
-    if (eocd < 0) throw new Error('ZIPの終端レコードが見つかりませんでした');
+    if (eocd < 0) return null;
     var diskNumber = view.getUint16(eocd + 4, true);
     var cdStartDisk = view.getUint16(eocd + 6, true);
     var count = view.getUint16(eocd + 10, true);
     var cdSize = view.getUint32(eocd + 12, true);
-    var offset = view.getUint32(eocd + 16, true);
-    if (count === 0xffff || cdSize === 0xffffffff || offset === 0xffffffff) {
+    var cdOffset = view.getUint32(eocd + 16, true);
+    if (count === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff) {
       throw new Error('ZIP64形式のZIPは未対応です');
     }
     if (diskNumber !== 0 || cdStartDisk !== 0) {
       throw new Error('分割アーカイブ（マルチディスクZIP）は未対応です');
     }
+    var eocdAbsOffset = tailOffset + eocd;
+    if (cdOffset + cdSize > totalSize || cdOffset + cdSize > eocdAbsOffset) {
+      throw new Error('ZIPのセントラルディレクトリが壊れています');
+    }
+    if (cdSize > MAX_CENTRAL_DIR_BYTES) {
+      throw new Error('ZIPのセントラルディレクトリが上限サイズを超えています');
+    }
+    return { count: count, cdSize: cdSize, cdOffset: cdOffset, eocdOffset: eocdAbsOffset };
+  }
+
+  function parseCentralDirectory(cdBytes, count) {
+    var view = new DataView(cdBytes.buffer, cdBytes.byteOffset, cdBytes.byteLength);
     var decoder = new TextDecoder('utf-8');
     var entries = [];
+    var offset = 0;
     for (var n = 0; n < count; n++) {
       if (offset + 46 > view.byteLength || view.getUint32(offset, true) !== 0x02014b50) {
         throw new Error('ZIPのセントラルディレクトリが壊れています');
@@ -98,7 +163,7 @@
       if (nextOffset > view.byteLength) {
         throw new Error('ZIPのセントラルディレクトリが壊れています');
       }
-      var nameBytes = bytes.subarray(offset + 46, offset + 46 + nameLen);
+      var nameBytes = cdBytes.subarray(offset + 46, offset + 46 + nameLen);
       var name = decoder.decode(nameBytes);
       entries.push({
         name: name,
@@ -116,6 +181,50 @@
       offset = nextOffset;
     }
     return entries;
+  }
+
+  // List entries from the central directory of a ZIP held in an ArrayBuffer
+  // (or Uint8Array / Buffer). Returns [{name, method, flags, compressedSize,
+  // uncompressedSize, localHeaderOffset, isDirectory, zip64, encrypted}].
+  function listEntries(buffer) {
+    var bytes = toUint8Array(buffer);
+    var meta = parseEOCD(bytes, 0, bytes.byteLength);
+    if (!meta) throw new Error('ZIPの終端レコードが見つかりませんでした');
+    var cdBytes = bytes.subarray(meta.cdOffset, meta.cdOffset + meta.cdSize);
+    return parseCentralDirectory(cdBytes, meta.count);
+  }
+
+  // List entries using partial reads from a `{size, read(offset, length)}` source.
+  // Reads only the EOCD tail (22 bytes fast path, up to 65557 bytes if commented)
+  // and the Central Directory range, never touching entry payloads.
+  function listEntriesFromSource(source) {
+    try {
+      validateSource(source);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (source.size < EOCD_MIN_SIZE) {
+      return Promise.reject(new Error('ZIPの終端レコードが見つかりませんでした'));
+    }
+    var fastOffset = source.size - EOCD_MIN_SIZE;
+    return readSlice(source, fastOffset, EOCD_MIN_SIZE).then(function (tail22) {
+      var meta = parseEOCD(tail22, fastOffset, source.size);
+      if (meta) return meta;
+      if (source.size === EOCD_MIN_SIZE) {
+        throw new Error('ZIPの終端レコードが見つかりませんでした');
+      }
+      var maxTail = Math.min(source.size, EOCD_MIN_SIZE + EOCD_MAX_COMMENT);
+      var tailOffset = source.size - maxTail;
+      return readSlice(source, tailOffset, maxTail).then(function (tailBytes) {
+        var found = parseEOCD(tailBytes, tailOffset, source.size);
+        if (!found) throw new Error('ZIPの終端レコードが見つかりませんでした');
+        return found;
+      });
+    }).then(function (meta) {
+      return readSlice(source, meta.cdOffset, meta.cdSize).then(function (cdBytes) {
+        return parseCentralDirectory(cdBytes, meta.count);
+      });
+    });
   }
 
   // Decide what to extract. Pure logic, shared by browser and Node.
@@ -180,48 +289,69 @@
     return n + ' bytes';
   }
 
-  // Extract one entry. `inflateRaw` is an injected function taking a
-  // Uint8Array of raw deflate data (and optional maxBytes) and returning a
-  // Promise<Uint8Array> (or a Uint8Array). Stored entries ignore it.
+  // Extract one entry using partial reads from a `{size, read(offset, length)}` source.
+  // Reads only the 30-byte local header and the entry's compressed payload.
+  // `inflateRaw` takes a Uint8Array (and optional maxBytes) and returns a
+  // Promise<Uint8Array> (or Uint8Array). Stored entries ignore it.
   // Optional `options.maxBytes` enforces an upper bound on actual output bytes.
-  function extractEntry(buffer, entry, inflateRaw, options) {
-    var bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
-    var view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    var off = entry.localHeaderOffset;
+  function extractEntryFromSource(source, entry, inflateRaw, options) {
+    try {
+      validateSource(source);
+    } catch (e) {
+      return Promise.reject(e);
+    }
     var maxBytes = (options && typeof options.maxBytes === 'number' &&
       isFinite(options.maxBytes) && options.maxBytes >= 0)
       ? options.maxBytes : MAX_ENTRY_UNCOMPRESSED;
-    if (off + 30 > view.byteLength || view.getUint32(off, true) !== 0x04034b50) {
+    if (entry.method !== 0 && entry.method !== 8) {
+      return Promise.reject(new Error('圧縮方式 ' + entry.method + ' は未対応です'));
+    }
+    if (entry.method === 8 && typeof inflateRaw !== 'function') {
+      return Promise.reject(new Error('この環境では deflate の展開ができません'));
+    }
+    var off = entry.localHeaderOffset;
+    if (typeof off !== 'number' || !isFinite(off) || off < 0 || off + 30 > source.size) {
       return Promise.reject(new Error('ローカルヘッダが見つかりません: ' + entry.displayName));
     }
-    var nameLen = view.getUint16(off + 26, true);
-    var extraLen = view.getUint16(off + 28, true);
-    var dataStart = off + 30 + nameLen + extraLen;
-    if (dataStart > view.byteLength || dataStart + entry.compressedSize > view.byteLength) {
-      return Promise.reject(new Error('圧縮データの範囲がZIPファイルサイズを超えています: ' + entry.displayName));
-    }
-    var data = bytes.subarray(dataStart, dataStart + entry.compressedSize);
-    if (entry.method === 0) {
-      if (data.byteLength > maxBytes) {
-        return Promise.reject(new Error('展開後サイズが上限（' + formatBytes(maxBytes) + '）を超えました: ' + entry.displayName));
+    return readSlice(source, off, 30).then(function (headerBytes) {
+      var view = new DataView(headerBytes.buffer, headerBytes.byteOffset, headerBytes.byteLength);
+      if (view.getUint32(0, true) !== 0x04034b50) {
+        throw new Error('ローカルヘッダが見つかりません: ' + entry.displayName);
       }
-      return Promise.resolve(new Uint8Array(data));
-    }
-    if (entry.method === 8) {
-      if (typeof inflateRaw !== 'function') {
-        return Promise.reject(new Error('この環境では deflate の展開ができません'));
+      var nameLen = view.getUint16(26, true);
+      var extraLen = view.getUint16(28, true);
+      var dataStart = off + 30 + nameLen + extraLen;
+      if (typeof entry.compressedSize !== 'number' || !isFinite(entry.compressedSize) ||
+          entry.compressedSize < 0 || dataStart > source.size ||
+          dataStart + entry.compressedSize > source.size) {
+        throw new Error('圧縮データの範囲がZIPファイルサイズを超えています: ' + entry.displayName);
+      }
+      if (entry.method === 0 && entry.compressedSize > maxBytes) {
+        throw new Error('展開後サイズが上限（' + formatBytes(maxBytes) + '）を超えました: ' + entry.displayName);
+      }
+      return readSlice(source, dataStart, entry.compressedSize);
+    }).then(function (data) {
+      if (entry.method === 0) {
+        if (data.byteLength > maxBytes) {
+          throw new Error('展開後サイズが上限（' + formatBytes(maxBytes) + '）を超えました: ' + entry.displayName);
+        }
+        return new Uint8Array(data);
       }
       return Promise.resolve()
         .then(function () { return inflateRaw(new Uint8Array(data), maxBytes); })
         .then(function (out) {
-          var arr = out instanceof Uint8Array ? out : new Uint8Array(out);
+          var arr = toUint8Array(out);
           if (arr.byteLength > maxBytes) {
             throw new Error('展開後サイズが上限（' + formatBytes(maxBytes) + '）を超えました: ' + entry.displayName);
           }
           return arr;
         });
-    }
-    return Promise.reject(new Error('圧縮方式 ' + entry.method + ' は未対応です'));
+    });
+  }
+
+  // Extract one entry from an in-memory ArrayBuffer / Uint8Array / Buffer.
+  function extractEntry(buffer, entry, inflateRaw, options) {
+    return extractEntryFromSource(createBufferSource(buffer), entry, inflateRaw, options);
   }
 
   var api = {
@@ -230,9 +360,13 @@
     TARGET_EXTENSIONS: TARGET_EXTENSIONS,
     isTargetEntry: isTargetEntry,
     sanitizeDisplayName: sanitizeDisplayName,
+    createBufferSource: createBufferSource,
+    createBlobSource: createBlobSource,
     listEntries: listEntries,
+    listEntriesFromSource: listEntriesFromSource,
     planExtraction: planExtraction,
     extractEntry: extractEntry,
+    extractEntryFromSource: extractEntryFromSource,
     formatBytes: formatBytes
   };
 
