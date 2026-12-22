@@ -40,10 +40,34 @@
     return typeof DecompressionStream !== 'undefined';
   }
 
-  // Raw-deflate decompression using only the browser's standard feature.
-  function inflateRawBrowser(bytes) {
+  // Raw-deflate decompression using only the browser's standard feature,
+  // aborting early if actual output bytes exceed maxBytes.
+  function inflateRawBrowser(bytes, maxBytes) {
+    var limit = typeof maxBytes === 'number' ? maxBytes : Zip.MAX_ENTRY_UNCOMPRESSED;
     var stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
-    return new Response(stream).arrayBuffer().then(function (buf) { return new Uint8Array(buf); });
+    var reader = stream.getReader();
+    var chunks = [];
+    var total = 0;
+    function pump() {
+      return reader.read().then(function (res) {
+        if (res.done) {
+          var out = new Uint8Array(total);
+          var offset = 0;
+          chunks.forEach(function (c) { out.set(c, offset); offset += c.byteLength; });
+          return out;
+        }
+        var chunk = res.value;
+        total += chunk.byteLength;
+        if (total > limit) {
+          return reader.cancel().then(function () {
+            throw new Error('展開後サイズが上限（' + Zip.formatBytes(limit) + '）を超えました');
+          });
+        }
+        chunks.push(chunk);
+        return pump();
+      });
+    }
+    return pump();
   }
 
   function decodeText(bytes) {
@@ -51,8 +75,9 @@
   }
 
   // Expand one selected .zip file into text inputs plus display notes.
+  // `budget` tracks cumulative uncompressed bytes across multiple selected ZIPs.
   // Returns a Promise of {inputs, notes, errors}.
-  function expandZipFile(file) {
+  function expandZipFile(file, budget) {
     var notes = [], errors = [], inputs = [];
     return file.arrayBuffer().then(function (buf) {
       var entries;
@@ -62,7 +87,7 @@
         errors.push(file.name + ': ZIPとして読み込めませんでした: ' + e.message);
         return { inputs: inputs, notes: notes, errors: errors };
       }
-      var plan = Zip.planExtraction(entries);
+      var plan = Zip.planExtraction(entries, { alreadyPlannedBytes: budget.usedBytes });
       notes.push(file.name + ': 全' + entries.length + '件のエントリのうち対象 ' +
         plan.toExtract.length + '件を展開します（対象外 ' + plan.nonTargetCount +
         '件は展開しませんでした）');
@@ -81,7 +106,10 @@
       var chain = Promise.resolve();
       plan.toExtract.forEach(function (entry) {
         chain = chain.then(function () {
-          return Zip.extractEntry(buf, entry, inflateRawBrowser).then(function (bytes) {
+          var remaining = Math.max(0, Zip.MAX_TOTAL_UNCOMPRESSED - budget.usedBytes);
+          var maxBytes = Math.min(Zip.MAX_ENTRY_UNCOMPRESSED, remaining);
+          return Zip.extractEntry(buf, entry, inflateRawBrowser, { maxBytes: maxBytes }).then(function (bytes) {
+            budget.usedBytes += bytes.byteLength;
             inputs.push({ name: entry.displayName, text: decodeText(bytes) });
           }).catch(function (e) {
             errors.push(file.name + ' / ' + entry.displayName + ': 展開に失敗しました: ' + e.message);
@@ -104,12 +132,13 @@
     var started = Date.now();
     var totalSize = files.reduce(function (n, f) { return n + f.size; }, 0);
     var historyEntries = [], songs = [], playlists = [], errors = [], kinds = [], zipNotes = [];
+    var zipBudget = { usedBytes: 0 };
 
     // First turn every selected file (plain or .zip) into text inputs.
     var inputsPromise = files.reduce(function (chain, f) {
       return chain.then(function (inputs) {
         if (/\.zip$/i.test(f.name)) {
-          return expandZipFile(f).then(function (r) {
+          return expandZipFile(f, zipBudget).then(function (r) {
             zipNotes = zipNotes.concat(r.notes);
             errors = errors.concat(r.errors);
             return inputs.concat(r.inputs);

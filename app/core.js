@@ -20,7 +20,7 @@
   /* ---------------- CSV parsing (RFC4180-ish, BOM aware) ---------------- */
   function parseCSV(text) {
     if (typeof text !== 'string') return [];
-    var src = text.replace(/^﻿/, '');
+    var src = text.replace(/^\ufeff/, '');
     var rows = [];
     var row = [];
     var field = '';
@@ -41,13 +41,23 @@
         row.push(field); field = '';
         rows.push(row); row = [];
       } else if (c === '\r') {
-        /* skip, handled by \n */
+        if (src[i + 1] === '\n') i++;
+        row.push(field); field = '';
+        rows.push(row); row = [];
       } else field += c;
     }
     if (field.length > 0 || row.length > 0) { row.push(field); rows.push(row); }
     return rows.filter(function (r) {
       return r.length > 1 || (r.length === 1 && r[0].trim() !== '');
     });
+  }
+
+  function maxRowWidth(rows) {
+    var max = 0;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].length > max) max = rows[i].length;
+    }
+    return max;
   }
 
   function csvEscape(v) {
@@ -63,17 +73,43 @@
   }
 
   /* ------------- column detection by content, not header names ------------- */
+  function findFirstVideoIdRow(rows, col) {
+    for (var i = 0; i < rows.length; i++) {
+      if (isVideoId((rows[i][col] || '').trim())) return i;
+    }
+    return -1;
+  }
+
   function detectVideoIdColumn(rows) {
     if (!rows.length) return -1;
-    var width = Math.max.apply(null, rows.map(function (r) { return r.length; }));
-    var best = -1, bestRatio = 0;
+    var width = maxRowWidth(rows);
+    var best = -1, bestRatio = 0, bestHits = 0;
     for (var col = 0; col < width; col++) {
       var total = 0, hit = 0;
-      rows.forEach(function (r) {
-        var v = (r[col] || '').trim();
-        if (v) { total++; if (isVideoId(v)) hit++; }
-      });
-      if (total > 0 && hit / total > bestRatio) { bestRatio = hit / total; best = col; }
+      var firstIdRow = -1;
+      for (var rIdx = 0; rIdx < rows.length; rIdx++) {
+        var v = (rows[rIdx][col] || '').trim();
+        if (v) {
+          total++;
+          if (isVideoId(v)) {
+            if (firstIdRow < 0) firstIdRow = rIdx;
+            hit++;
+          }
+        }
+      }
+      if (hit === 0) continue;
+      var ratio = total > 0 ? hit / total : 0;
+      // Allow a few leading metadata/sub-header rows (older Takeout playlist CSV format).
+      if (firstIdRow > 0 && firstIdRow <= 5) {
+        var remRows = rows.length - firstIdRow;
+        var suffixRatio = remRows > 0 ? hit / remRows : 0;
+        if (suffixRatio > ratio) ratio = suffixRatio;
+      }
+      if (ratio > bestRatio || (ratio === bestRatio && hit > bestHits)) {
+        bestRatio = ratio;
+        bestHits = hit;
+        best = col;
+      }
     }
     return bestRatio >= 0.5 ? best : -1;
   }
@@ -81,23 +117,32 @@
   function looksLikeDate(v) {
     var s = safeStr(v).trim();
     if (!s) return false;
-    if (/^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2})?/.test(s)) return true;
+    if (/^\d{4}-\d{1,2}-\d{1,2}([T ]\d{1,2}:\d{2})?/.test(s)) return true;
     if (/^\d{4}\/\d{1,2}\/\d{1,2}/.test(s)) return true;
-    // Takeout playlist timestamps like "2025 Jan 05, 01:02:03 PM UTC" / Japanese dates
-    if (/\d{4}.*(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec|年)/.test(s) && /\d/.test(s)) {
-      return !isNaN(Date.parse(s)) || /年/.test(s);
+    if (/^\d{4}年\d{1,2}月\d{1,2}日/.test(s)) return true;
+    // English Takeout timestamps: "2025 Jan 05, 01:02:03 PM UTC",
+    // "Jan 5, 2025, 1:02:03 PM UTC", "Jan 10, 2025, 10:00:00 AM JST", "5 Jan 2025".
+    if (/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b/i.test(s) && /\b\d{4}\b/.test(s)) {
+      if (!isNaN(Date.parse(s))) return true;
+      var withoutTz = s.replace(/\s+[A-Z]{2,5}$/, '');
+      if (withoutTz !== s && !isNaN(Date.parse(withoutTz))) return true;
     }
     return false;
   }
 
   function detectDateColumn(rows, excludeCol) {
     if (!rows.length) return -1;
-    var width = Math.max.apply(null, rows.map(function (r) { return r.length; }));
+    var targetRows = rows;
+    if (typeof excludeCol === 'number' && excludeCol >= 0) {
+      var idRows = rows.filter(function (r) { return isVideoId((r[excludeCol] || '').trim()); });
+      if (idRows.length) targetRows = idRows;
+    }
+    var width = maxRowWidth(targetRows);
     var best = -1, bestRatio = 0;
     for (var col = 0; col < width; col++) {
       if (col === excludeCol) continue;
       var total = 0, hit = 0;
-      rows.forEach(function (r) {
+      targetRows.forEach(function (r) {
         var v = (r[col] || '').trim();
         if (v) { total++; if (looksLikeDate(v)) hit++; }
       });
@@ -107,29 +152,46 @@
   }
 
   // Split a parsed CSV into header row (if present) and data rows.
-  // A header row is one whose video-ID column does NOT contain a video ID.
+  // Supports both a single header row and a few leading metadata/sub-header rows.
   function splitHeader(rows, idCol) {
     if (!rows.length) return { header: null, data: [] };
-    var first = rows[0];
-    if (idCol >= 0 && !isVideoId((first[idCol] || '').trim())) {
-      return { header: first, data: rows.slice(1) };
+    if (idCol >= 0) {
+      var firstIdRow = findFirstVideoIdRow(rows, idCol);
+      if (firstIdRow === 0) return { header: null, data: rows };
+      if (firstIdRow > 0) return { header: rows[firstIdRow - 1], data: rows.slice(firstIdRow) };
+      return { header: rows[0], data: rows.slice(1) };
     }
     return { header: null, data: rows };
   }
 
   /* ---------------- watch history: JSON ---------------- */
+  var DELETED_TITLE_RE = /^(?:\[?(?:deleted video|private video|unavailable video|削除された動画|非公開動画|非公開の動画)\]?|a video that has been removed|a private video|a deleted video)$/i;
+
+  function isYoutubeHost(host) {
+    return /(^|\.)youtube\.com$|(^|\.)youtu\.be$/i.test(safeStr(host));
+  }
+
   function extractVideoIdFromUrl(urlStr) {
     var s = safeStr(urlStr).trim();
     if (!s) return null;
     try {
       var u = new URL(s);
+      if (!isYoutubeHost(u.hostname)) return null;
       var v = u.searchParams.get('v');
-      if (isVideoId(v || '')) return v;
-      // youtu.be/<id> form
+      if (isVideoId(v || '')) return v.trim();
       var seg = u.pathname.split('/').filter(Boolean);
-      if (seg.length && isVideoId(seg[seg.length - 1])) return seg[seg.length - 1];
+      // youtu.be/<id>
+      if (/(^|\.)youtu\.be$/i.test(u.hostname)) {
+        if (seg.length && isVideoId(seg[0])) return seg[0];
+        return null;
+      }
+      // youtube.com/shorts/<id>, /embed/<id>, /live/<id>, /v/<id>
+      if (seg.length >= 2 && /^(shorts|embed|live|v)$/i.test(seg[0]) && isVideoId(seg[1])) {
+        return seg[1];
+      }
       return null;
     } catch (e) {
+      if (!/youtube\.com|youtu\.be/i.test(s)) return null;
       var m = s.match(/[?&]v=([A-Za-z0-9_-]{11})/);
       return m ? m[1] : null;
     }
@@ -137,15 +199,20 @@
 
   function normalizeHistoryTitle(rawTitle) {
     var t = safeStr(rawTitle).trim();
-    if (t.indexOf('Watched ') === 0) t = t.slice('Watched '.length);
-    var suffix = ' を視聴しました';
-    if (t.slice(-suffix.length) === suffix) t = t.slice(0, -suffix.length);
+    t = t.replace(/^Watched[\s\u00a0]+/, '');
+    t = t.replace(/[\s\u3000]*を視聴しました$/, '');
     return t.trim();
   }
 
   function entryContainsAdsMarker(entry) {
-    try { return JSON.stringify(entry).indexOf('Google Ads') !== -1; }
-    catch (e) { return false; }
+    if (!entry || !Array.isArray(entry.details)) return false;
+    for (var i = 0; i < entry.details.length; i++) {
+      var item = entry.details[i];
+      if (item && typeof item.name === 'string' && /Google Ads|Google\s*広告/i.test(item.name)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   function classifyEntry(entry, videoId, channel, titleUrl) {
@@ -154,7 +221,7 @@
     var host = '';
     if (titleUrl) { try { host = new URL(titleUrl).hostname; } catch (e) { host = ''; } }
     if (host === 'music.youtube.com') signals.push('music-domain');
-    if (channel && / - Topic$/.test(channel)) signals.push('topic-channel');
+    if (channel && / - (?:Topic|トピック)$/.test(channel)) signals.push('topic-channel');
     if (signals.length) return { kind: 'music', signals: signals };
     if (entry && entry.header) return { kind: 'video', signals: [] };
     if (videoId || titleUrl) return { kind: 'video', signals: [] };
@@ -166,7 +233,7 @@
   //  deletedWithId, deletedWithoutId}
   function parseHistoryJSON(text) {
     var data;
-    try { data = JSON.parse(text); } catch (e) { return { entries: [], error: 'JSON parse failed: ' + e.message }; }
+    try { data = JSON.parse(safeStr(text).replace(/^\ufeff/, '')); } catch (e) { return { entries: [], error: 'JSON parse failed: ' + e.message }; }
     if (!Array.isArray(data)) return { entries: [], error: 'watch history JSON is not an array' };
     var entries = data.map(function (raw) {
       var entry = (raw && typeof raw === 'object') ? raw : {};
@@ -181,10 +248,15 @@
       var isAd = entryContainsAdsMarker(entry);
       var deletedWithId = false, deletedWithoutId = false;
       var titleIsUrl = /^https?:\/\//.test(title);
-      if (videoId && (titleIsUrl || !channel && title === safeStr(titleUrl))) deletedWithId = true;
+      var titleIsDeletedMarker = DELETED_TITLE_RE.test(title);
+      if (videoId && (titleIsUrl || (!channel && title === safeStr(titleUrl)) || titleIsDeletedMarker)) {
+        deletedWithId = true;
+      }
       if (!videoId && !titleUrl &&
-          (/video that has been removed/i.test(safeStr(entry.title)) ||
-           /削除された動画/.test(safeStr(entry.title)))) deletedWithoutId = true;
+          (titleIsDeletedMarker ||
+           /video that has been removed|削除された動画|非公開(?:の)?動画/i.test(safeStr(entry.title)))) {
+        deletedWithoutId = true;
+      }
       var cls = classifyEntry(entry, videoId, channel, titleUrl);
       return {
         videoId: videoId,
@@ -205,27 +277,39 @@
   /* ---------------- watch history: HTML (simple parser) ---------------- */
   function decodeEntities(s) {
     return safeStr(s)
-      .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-      .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ');
+      .replace(/&#x([0-9a-fA-F]+);/g, function (_, hex) {
+        var cp = parseInt(hex, 16);
+        return (cp >= 0 && cp <= 0x10ffff) ? String.fromCodePoint(cp) : _;
+      })
+      .replace(/&#(\d+);/g, function (_, dec) {
+        var cp = parseInt(dec, 10);
+        return (cp >= 0 && cp <= 0x10ffff) ? String.fromCodePoint(cp) : _;
+      })
+      .replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&nbsp;/g, ' ')
+      .replace(/&amp;/g, '&');
   }
   function stripTags(s) { return decodeEntities(safeStr(s).replace(/<[^>]*>/g, '')).trim(); }
 
-  // Simple parser for the Takeout watch-history HTML shape: repeated blocks
-  // whose first anchor is a watch URL (title), optionally followed by a
-  // channel anchor. Blocks without a watch URL but containing a removed-video
-  // notice count as deletedWithoutId.
+  // Simple parser for the Takeout watch-history HTML shape: repeated outer-cell
+  // (or content-cell) blocks whose first watch anchor is the video title,
+  // optionally followed by a channel anchor and a caption/details cell.
   function parseHistoryHTML(text) {
-    var src = safeStr(text);
+    var src = safeStr(text).replace(/^\ufeff/, '');
     var entries = [];
-    var blocks = src.split(/class="[^"]*content-cell[^"]*"/);
+    var blocks = src.split(/class="[^"]*outer-cell[^"]*"/i);
+    if (blocks.length <= 1) blocks = src.split(/class="[^"]*content-cell[^"]*"/i);
     var chunks = blocks.length > 1 ? blocks.slice(1) : [src];
-    var anchorRe = /<a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+    var anchorRe = /<a\b[^>]+href=(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]*?)<\/a>/gi;
     chunks.forEach(function (chunk) {
+      var headerMatch = chunk.match(/class="[^"]*header-cell[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      var headerText = headerMatch ? stripTags(headerMatch[1]) : '';
       var anchors = [];
       var m;
       anchorRe.lastIndex = 0;
       while ((m = anchorRe.exec(chunk)) !== null) {
-        anchors.push({ href: decodeEntities(m[1]), text: stripTags(m[2]) });
+        var href = decodeEntities(m[1] !== undefined ? m[1] : m[2]);
+        anchors.push({ href: href, text: stripTags(m[3]) });
       }
       var watch = null, channel = null;
       anchors.forEach(function (a) {
@@ -233,23 +317,30 @@
         if (id && !watch) watch = { id: id, title: a.text, url: a.href };
         else if (!channel && /channel\/|user\/|@/.test(a.href)) channel = a.text;
       });
+      var captionMatch = chunk.match(/class="[^"]*mdl-typography--caption[^"]*"[^>]*>([\s\S]*?)<\/div>/i);
+      var isAd = captionMatch
+        ? /From Google Ads|Google\s*広告/i.test(stripTags(captionMatch[1]))
+        : /From Google Ads|Google\s*広告より/i.test(stripTags(chunk.replace(/<a\b[\s\S]*?<\/a>/gi, '')));
       if (watch) {
-        var cls = classifyEntry({}, watch.id, channel, watch.url);
+        var normTitle = normalizeHistoryTitle(watch.title);
+        var titleIsUrl = /^https?:\/\//.test(normTitle);
+        var deletedWithId = titleIsUrl || (!channel && normTitle === watch.url) || DELETED_TITLE_RE.test(normTitle);
+        var cls = classifyEntry(headerText ? { header: headerText } : {}, watch.id, channel, watch.url);
         entries.push({
           videoId: watch.id,
-          title: normalizeHistoryTitle(watch.title),
+          title: deletedWithId ? '' : normTitle,
           rawTitle: watch.title,
           channel: channel,
           time: null,
           kind: cls.kind, signals: cls.signals,
-          isAd: /Google Ads/.test(chunk),
-          deletedWithId: false, deletedWithoutId: false
+          isAd: isAd,
+          deletedWithId: deletedWithId, deletedWithoutId: false
         });
-      } else if (/削除された動画|video that has been removed/i.test(stripTags(chunk))) {
+      } else if (/削除された動画|非公開(?:の)?動画|video that has been removed|private video|deleted video/i.test(stripTags(chunk))) {
         entries.push({
           videoId: null, title: '', rawTitle: stripTags(chunk).slice(0, 80),
           channel: null, time: null, kind: 'unknown', signals: [],
-          isAd: false, deletedWithId: false, deletedWithoutId: true
+          isAd: isAd, deletedWithId: false, deletedWithoutId: true
         });
       }
     });
@@ -267,7 +358,7 @@
     var dateCol = detectDateColumn(data, idColAll);
     // Playlists carry an added-at timestamp column; the music library does not.
     if (dateCol >= 0) return { type: 'playlist', rows: rows };
-    var width = Math.max.apply(null, data.map(function (r) { return r.length; }));
+    var width = maxRowWidth(data);
     if (width - 1 >= 2) return { type: 'musicLibrary', rows: rows };
     return { type: 'unknown', rows: rows };
   }
@@ -278,29 +369,43 @@
     if (idCol < 0) return { songs: [], error: 'no video ID column found' };
     var split = splitHeader(rows, idCol);
     var header = split.header;
-    function headerCol(re) {
-      if (!header) return -1;
-      for (var i = 0; i < header.length; i++) if (re.test(header[i])) return i;
-      return -1;
+    function headerCols(re) {
+      var found = [];
+      if (!header) return found;
+      for (var i = 0; i < header.length; i++) {
+        if (i !== idCol && re.test(header[i].trim())) found.push(i);
+      }
+      return found;
     }
-    var titleCol = headerCol(/song|title|曲名|タイトル/i);
-    var artistCol = headerCol(/artist|アーティスト/i);
+    function headerCol(re) {
+      var found = headerCols(re);
+      return found.length ? found[0] : -1;
+    }
+    var titleCol = headerCol(/song|曲名|^曲$/i);
+    if (titleCol < 0) titleCol = headerCol(/title|タイトル/i);
+    var artistCols = headerCols(/artist|アーティスト/i);
     var albumCol = headerCol(/album|アルバム/i);
     var others = [];
-    var width = Math.max.apply(null, rows.map(function (r) { return r.length; }));
+    var width = maxRowWidth(rows);
     for (var i = 0; i < width; i++) if (i !== idCol) others.push(i);
     if (titleCol < 0) titleCol = others.length ? others[0] : -1;
-    if (artistCol < 0) artistCol = others.length ? others[others.length - 1] : -1;
+    if (!artistCols.length && others.length >= 2) {
+      var lastOther = others[others.length - 1];
+      if (lastOther !== titleCol) artistCols = [lastOther];
+    }
     if (albumCol < 0) {
-      var mid = others.filter(function (c) { return c !== titleCol && c !== artistCol; });
+      var mid = others.filter(function (c) { return c !== titleCol && artistCols.indexOf(c) === -1; });
       albumCol = mid.length ? mid[0] : -1;
     }
     var songs = split.data.map(function (r) {
+      var artists = artistCols
+        .map(function (c) { return (r[c] || '').trim(); })
+        .filter(Boolean);
       return {
         videoId: (r[idCol] || '').trim(),
         title: titleCol >= 0 ? (r[titleCol] || '').trim() : '',
         album: albumCol >= 0 ? (r[albumCol] || '').trim() : '',
-        artist: artistCol >= 0 ? (r[artistCol] || '').trim() : ''
+        artist: artists.join(', ')
       };
     }).filter(function (s) { return isVideoId(s.videoId); });
     return { songs: songs, error: null };
@@ -322,19 +427,46 @@
   }
 
   /* ---------------- file type detection by content ---------------- */
+  function looksLikeWatchHistoryItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.titleUrl && extractVideoIdFromUrl(item.titleUrl)) return true;
+    var rawTitle = safeStr(item.title).trim();
+    if (/^Watched[\s\u00a0]|[\s\u3000]*を視聴しました$|削除された動画|非公開(?:の)?動画|video that has been removed/i.test(rawTitle)) {
+      return true;
+    }
+    if (Array.isArray(item.activityControls)) {
+      for (var i = 0; i < item.activityControls.length; i++) {
+        if (/watch history|再生履歴/i.test(safeStr(item.activityControls[i]))) return true;
+      }
+    }
+    return false;
+  }
+
   function detectFileType(name, text) {
-    var t = safeStr(text).replace(/^﻿/, '').trim();
+    var t = safeStr(text).replace(/^\ufeff/, '').trim();
     if (!t) return 'unknown';
     if (t[0] === '[' || t[0] === '{') {
       try {
         var d = JSON.parse(t);
-        if (Array.isArray(d) && d.length && typeof d[0] === 'object' &&
-            ('title' in d[0] || 'titleUrl' in d[0] || 'header' in d[0])) return 'historyJSON';
+        if (Array.isArray(d) && d.length) {
+          for (var i = 0; i < d.length; i++) {
+            if (looksLikeWatchHistoryItem(d[i])) return 'historyJSON';
+          }
+        }
       } catch (e) { /* fall through */ }
       return 'unknown';
     }
-    if (t[0] === '<') return 'historyHTML';
-    return classifyCSV(text).type === 'unknown' ? 'unknown' : classifyCSV(text).type;
+    if (t[0] === '<') {
+      if (/(?:youtube\.com\/(?:watch\?[^"'\s]*v=|shorts\/|live\/|embed\/)|youtu\.be\/)[A-Za-z0-9_-]{11}/i.test(t)) {
+        return 'historyHTML';
+      }
+      if (/class="[^"]*(?:outer-cell|content-cell)[^"]*"/i.test(t) &&
+          /を視聴しました|Watched[\s\u00a0]|削除された動画|非公開(?:の)?動画|video that has been removed/i.test(t)) {
+        return 'historyHTML';
+      }
+      return 'unknown';
+    }
+    return classifyCSV(text).type;
   }
 
   /* ---------------- dictionary + enrichment ---------------- */
@@ -346,6 +478,8 @@
       if (!e.title) return;
       if (!fromHistory[e.videoId]) {
         fromHistory[e.videoId] = { title: e.title, channelOrArtist: e.channel || '', watched: true };
+      } else if (!fromHistory[e.videoId].channelOrArtist && e.channel) {
+        fromHistory[e.videoId].channelOrArtist = e.channel;
       }
     });
     (songs || []).forEach(function (s) {

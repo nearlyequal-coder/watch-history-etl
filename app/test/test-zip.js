@@ -11,8 +11,13 @@ const zlib = require('zlib');
 const Core = require('../core.js');
 const Zip = require('../zip.js');
 
+const { buildZip, buildSampleZipBuffer } = require('./make-fixture.js');
+
 const fixturePath = path.join(__dirname, 'fixtures', 'sample-takeout.zip');
-assert.ok(fs.existsSync(fixturePath), 'fixture missing: run node test/make-fixture.js first');
+if (!fs.existsSync(fixturePath)) {
+  fs.mkdirSync(path.dirname(fixturePath), { recursive: true });
+  fs.writeFileSync(fixturePath, buildSampleZipBuffer());
+}
 const zipBuf = fs.readFileSync(fixturePath);
 
 let passed = 0;
@@ -112,6 +117,80 @@ check('an unsupported compression method is reported, not extracted', () => {
     assert.strictEqual(enriched.stats.fromMusic, 1);
     assert.strictEqual(enriched.stats.unmatched, 2);
     assert.strictEqual(enriched.stats.completionRate, 0.6);
+  });
+
+  /* --- edge cases: cumulative limit, actual byte limit, macOS metadata, EOCD/ZIP64 --- */
+  check('macOS metadata entries (__MACOSX/ and ._*) are skipped as non-targets', () => {
+    assert.strictEqual(Zip.isTargetEntry({ name: '__MACOSX/Takeout/._watch-history.json', isDirectory: false }), false);
+    assert.strictEqual(Zip.isTargetEntry({ name: 'Takeout/._playlist.csv', isDirectory: false }), false);
+    assert.strictEqual(Zip.isTargetEntry({ name: 'Takeout/playlist.csv', isDirectory: false }), true);
+  });
+
+  check('cumulative total limit across multiple ZIPs is enforced via alreadyPlannedBytes', () => {
+    const half = 200 * 1024 * 1024;
+    const mk = (name, size) => ({
+      name, displayName: name, method: 8, flags: 0, isDirectory: false,
+      encrypted: false, zip64: false, compressedSize: 10, uncompressedSize: size, localHeaderOffset: 0,
+    });
+    const p1 = Zip.planExtraction([mk('a.json', half), mk('b.json', half)]);
+    assert.strictEqual(p1.toExtract.length, 2);
+    assert.strictEqual(p1.cumulativePlannedBytes, 400 * 1024 * 1024);
+
+    const p2 = Zip.planExtraction(
+      [mk('c.json', half), mk('d.csv', 50 * 1024 * 1024)],
+      { alreadyPlannedBytes: p1.cumulativePlannedBytes }
+    );
+    assert.strictEqual(p2.oversize.length, 1);
+    assert.strictEqual(p2.oversize[0].entry.name, 'c.json');
+    assert.strictEqual(p2.toExtract.length, 1);
+    assert.strictEqual(p2.toExtract[0].name, 'd.csv');
+    assert.strictEqual(p2.cumulativePlannedBytes, 450 * 1024 * 1024);
+  });
+
+  await checkAsync('extractEntry rejects deflate/stored output exceeding maxBytes even if header under-reports', async () => {
+    const payload = Buffer.alloc(1024, 0x41);
+    const zDeflate = buildZip([{ name: 'bomb.json', data: payload, method: 8 }]);
+    const eDeflate = Zip.listEntries(zDeflate)[0];
+    await assert.rejects(
+      () => Zip.extractEntry(zDeflate, eDeflate, inflateRawNode, { maxBytes: 100 }),
+      /上限/
+    );
+    const zStored = buildZip([{ name: 'stored.json', data: payload, method: 0 }]);
+    const eStored = Zip.listEntries(zStored)[0];
+    await assert.rejects(
+      () => Zip.extractEntry(zStored, eStored, inflateRawNode, { maxBytes: 100 }),
+      /上限/
+    );
+  });
+
+  await checkAsync('extractEntry rejects entry whose compressed range exceeds buffer length', async () => {
+    const z = buildZip([{ name: 'ok.json', data: Buffer.from('[]'), method: 0 }]);
+    const entry = Object.assign({}, Zip.listEntries(z)[0], { compressedSize: 999999 });
+    await assert.rejects(
+      () => Zip.extractEntry(z, entry, inflateRawNode),
+      /範囲がZIPファイルサイズを超えて/
+    );
+  });
+
+  check('listEntries validates EOCD comment length and rejects ZIP64 cdSize / multi-disk', () => {
+    // Valid ZIP with a comment that contains a fake EOCD signature (0x06054b50)
+    const base = buildZip([{ name: 'a.json', data: Buffer.from('[]'), method: 0 }]);
+    const comment = Buffer.from([0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00]);
+    const withComment = Buffer.concat([base, comment]);
+    withComment.writeUInt16LE(comment.length, base.length - 2);
+    const listed = Zip.listEntries(withComment);
+    assert.strictEqual(listed.length, 1);
+    assert.strictEqual(listed[0].name, 'a.json');
+
+    // ZIP64 central directory size sentinel (0xffffffff)
+    const zip64Cd = Buffer.from(base);
+    zip64Cd.writeUInt32LE(0xffffffff, zip64Cd.length - 10);
+    assert.throws(() => Zip.listEntries(zip64Cd), /ZIP64/);
+
+    // Multi-disk ZIP (diskNumber = 1)
+    const multiDisk = Buffer.from(base);
+    multiDisk.writeUInt16LE(1, multiDisk.length - 18);
+    assert.throws(() => Zip.listEntries(multiDisk), /マルチディスク/);
   });
 
   console.log('\nAll ' + passed + ' ZIP checks passed.');

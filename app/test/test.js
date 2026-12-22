@@ -122,4 +122,149 @@ check('enriched CSV escapes titles containing commas', () => {
   assert.ok(csv.includes('"Synthetic Song, Delta Version"'));
 });
 
+/* --- edge cases: locale, HTML/JSON parity, deleted/private, CSV variations --- */
+check('japanese suffix without space or with full-width space is stripped', () => {
+  assert.strictEqual(Core.normalizeHistoryTitle('合成タイトルを視聴しました'), '合成タイトル');
+  assert.strictEqual(Core.normalizeHistoryTitle('合成タイトル　を視聴しました'), '合成タイトル');
+  assert.strictEqual(Core.normalizeHistoryTitle('Watched\u00a0NBSP Title'), 'NBSP Title');
+});
+
+check('japanese " - トピック" channel is classified as YouTube Music', () => {
+  const j = JSON.stringify([{
+    header: 'YouTube',
+    title: '合成楽曲 を視聴しました',
+    titleUrl: 'https://www.youtube.com/watch?v=NNNNNNNNNNN',
+    subtitles: [{ name: 'サンプル歌手 - トピック' }]
+  }]);
+  const r = Core.parseHistoryJSON(j);
+  assert.strictEqual(r.entries[0].kind, 'music');
+  assert.ok(r.entries[0].signals.includes('topic-channel'));
+});
+
+check('ads: Japanese details excluded, normal video mentioning Google Ads is kept', () => {
+  const j = JSON.stringify([
+    {
+      header: 'YouTube',
+      title: '広告動画 を視聴しました',
+      titleUrl: 'https://www.youtube.com/watch?v=OOOOOOOOOOO',
+      details: [{ name: 'Google 広告より' }]
+    },
+    {
+      header: 'YouTube',
+      title: 'Watched How to use Google Ads in 2025',
+      titleUrl: 'https://www.youtube.com/watch?v=PPPPPPPPPPP',
+      subtitles: [{ name: 'Marketing Tips' }]
+    }
+  ]);
+  const r = Core.parseHistoryJSON(j);
+  assert.strictEqual(r.entries[0].isAd, true);
+  assert.strictEqual(r.entries[1].isAd, false);
+});
+
+check('extractVideoIdFromUrl handles shorts/live/youtu.be and ignores /user/11chars', () => {
+  assert.strictEqual(Core.extractVideoIdFromUrl('https://www.youtube.com/shorts/QQQQQQQQQQQ'), 'QQQQQQQQQQQ');
+  assert.strictEqual(Core.extractVideoIdFromUrl('https://www.youtube.com/live/RRRRRRRRRRR?si=abc'), 'RRRRRRRRRRR');
+  assert.strictEqual(Core.extractVideoIdFromUrl('https://youtu.be/SSSSSSSSSSS'), 'SSSSSSSSSSS');
+  assert.strictEqual(Core.extractVideoIdFromUrl('https://www.youtube.com/user/ElevenChars'), null);
+  assert.strictEqual(Core.extractVideoIdFromUrl('https://example.com/path/ElevenChars'), null);
+});
+
+check('deleted/private placeholder titles with ID are marked deletedWithId and excluded from dict', () => {
+  const j = JSON.stringify([
+    { header: 'YouTube', title: '非公開動画 を視聴しました', titleUrl: 'https://www.youtube.com/watch?v=TTTTTTTTTTT' },
+    { header: 'YouTube', title: 'Watched Private video', titleUrl: 'https://www.youtube.com/watch?v=UUUUUUUUUUU' },
+    { header: 'YouTube', title: '非公開動画 を視聴しました' }
+  ]);
+  const r = Core.parseHistoryJSON(j);
+  assert.strictEqual(r.entries[0].deletedWithId, true);
+  assert.strictEqual(r.entries[0].title, '');
+  assert.strictEqual(r.entries[1].deletedWithId, true);
+  assert.strictEqual(r.entries[2].deletedWithoutId, true);
+  const d = Core.buildDictionary(r.entries, []);
+  assert.strictEqual(d.fromHistory['TTTTTTTTTTT'], undefined);
+  assert.strictEqual(d.fromHistory['UUUUUUUUUUU'], undefined);
+});
+
+check('HTML outer-cell parses header-cell (YTM), caption ads, deletedWithId, and numeric entities', () => {
+  const h = [
+    '<div class="outer-cell"><div class="header-cell"><p>YouTube Music</p></div>',
+    '<div class="content-cell"><a href="https://www.youtube.com/watch?v=VVVVVVVVVVV">Rock &#x27;n&#x27; Roll &amp;lt;Live&amp;gt;</a> を視聴しました<br>',
+    '<a href="https://www.youtube.com/channel/UCsynthetic99">Band</a></div></div>',
+    '<div class="outer-cell"><div class="header-cell"><p>YouTube</p></div>',
+    '<div class="content-cell"><a href="https://www.youtube.com/watch?v=WWWWWWWWWWW">Ad Video</a></div>',
+    '<div class="content-cell mdl-typography--caption"><b>詳細:</b><br>Google 広告より</div></div>',
+    '<div class="outer-cell"><div class="content-cell">',
+    '<a href="https://www.youtube.com/watch?v=XXXXXXXXXXX">https://www.youtube.com/watch?v=XXXXXXXXXXX</a></div></div>'
+  ].join('\n');
+  const r = Core.parseHistoryHTML(h);
+  assert.strictEqual(r.entries.length, 3);
+  assert.strictEqual(r.entries[0].kind, 'music');
+  assert.strictEqual(r.entries[0].title, "Rock 'n' Roll &lt;Live&gt;");
+  assert.strictEqual(r.entries[1].isAd, true);
+  assert.strictEqual(r.entries[2].deletedWithId, true);
+  assert.strictEqual(r.entries[2].title, '');
+});
+
+check('detectFileType rejects search-history JSON/HTML and archive_browser.html, accepts BOM JSON', () => {
+  const searchJson = JSON.stringify([{
+    header: 'YouTube',
+    title: 'Searched for synthetic query',
+    titleUrl: 'https://www.youtube.com/results?search_query=synthetic',
+    activityControls: ['YouTube search history']
+  }]);
+  const archiveHtml = '<!DOCTYPE html><html><body><h1>Google Takeout</h1><a href="YouTube/file.csv">file</a></body></html>';
+  const searchHtml = '<div class="outer-cell"><div class="content-cell"><a href="https://www.youtube.com/results?search_query=cat">cat</a> を検索しました</div></div>';
+  assert.strictEqual(Core.detectFileType('search-history.json', searchJson), 'unknown');
+  assert.strictEqual(Core.detectFileType('archive_browser.html', archiveHtml), 'unknown');
+  assert.strictEqual(Core.detectFileType('search-history.html', searchHtml), 'unknown');
+  const bomJson = '\ufeff' + histText;
+  assert.strictEqual(Core.detectFileType('watch-history.json', bomJson), 'historyJSON');
+  assert.strictEqual(Core.parseHistoryJSON(bomJson).error, null);
+});
+
+check('playlist CSV: handles older 2-section metadata header and month-first/Japanese timestamps', () => {
+  const legacyCsv = [
+    'Playlist ID,Channel ID,Time Created,Time Updated,Title,Description,Visibility',
+    'PLsynthetic00000001,UCsynthetic00000001,2020-01-01 00:00:00 UTC,2025-01-01 00:00:00 UTC,ElevenChars,,Private',
+    '',
+    'Video ID,Time Added',
+    'AAAAAAAAAAA,"Jan 5, 2025, 1:02:03 PM UTC"',
+    'BBBBBBBBBBB,"Jan 10, 2025, 10:00:00 AM JST"'
+  ].join('\r\n');
+  assert.strictEqual(Core.detectFileType('legacy.csv', legacyCsv), 'playlist');
+  const pl = Core.parsePlaylist(legacyCsv, 'legacy');
+  assert.strictEqual(pl.items.length, 2);
+  assert.strictEqual(pl.items[0].videoId, 'AAAAAAAAAAA');
+  assert.strictEqual(pl.items[0].addedAt, 'Jan 5, 2025, 1:02:03 PM UTC');
+  assert.strictEqual(pl.items[1].addedAt, 'Jan 10, 2025, 10:00:00 AM JST');
+
+  const jaCsv = '動画 ID,追加日時\nAAAAAAAAAAA,2025年1月5日 12:34:56 JST\n';
+  assert.strictEqual(Core.detectFileType('ja.csv', jaCsv), 'playlist');
+});
+
+check('music library CSV: handles Japanese headers and multiple Artist Name columns', () => {
+  const multiArtistCsv = [
+    'Video ID,Song Title,Album Title,Artist Name 1,Artist Name 2',
+    'YYYYYYYYYYY,Duet Track,Album X,Artist One,Artist Two'
+  ].join('\n');
+  assert.strictEqual(Core.detectFileType('songs.csv', multiArtistCsv), 'musicLibrary');
+  const m1 = Core.parseMusicLibrary(multiArtistCsv);
+  assert.strictEqual(m1.songs[0].title, 'Duet Track');
+  assert.strictEqual(m1.songs[0].album, 'Album X');
+  assert.strictEqual(m1.songs[0].artist, 'Artist One, Artist Two');
+
+  const jaMusicCsv = '動画 ID,曲,アルバム,アーティスト\nZZZZZZZZZZZ,合成曲,合成盤,合成歌手\n';
+  const m2 = Core.parseMusicLibrary(jaMusicCsv);
+  assert.strictEqual(m2.songs[0].title, '合成曲');
+  assert.strictEqual(m2.songs[0].artist, '合成歌手');
+});
+
+check('buildDictionary backfills missing channel from later history entry for same videoId', () => {
+  const d = Core.buildDictionary([
+    { videoId: 'AAAAAAAAAAA', title: 'Title A', channel: null, isAd: false, deletedWithId: false, deletedWithoutId: false },
+    { videoId: 'AAAAAAAAAAA', title: 'Title A', channel: 'Channel A', isAd: false, deletedWithId: false, deletedWithoutId: false }
+  ], []);
+  assert.strictEqual(d.fromHistory['AAAAAAAAAAA'].channelOrArtist, 'Channel A');
+});
+
 console.log('\nAll ' + passed + ' checks passed.');

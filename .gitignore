@@ -1,5 +1,8 @@
 # 配布用パッケージ（生成物）
 takeout-mvp-v0.2.zip
 
+# テスト用ZIPフィクスチャ（app/test/make-fixture.js で生成）
+app/test/fixtures/
+
 # 実データは絶対に含めない
 # Takeoutの実ファイルや、実タイトルを含む出力CSVを置かないこと
