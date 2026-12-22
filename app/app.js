@@ -74,23 +74,24 @@
     return new TextDecoder('utf-8').decode(bytes);
   }
 
-  // Expand one selected .zip file into text inputs plus display notes.
+  // Expand one selected .zip file into text inputs plus display notes using
+  // partial reads (File.slice) so non-target entries are never read into memory.
   // `budget` tracks cumulative uncompressed bytes across multiple selected ZIPs.
   // Returns a Promise of {inputs, notes, errors}.
   function expandZipFile(file, budget) {
     var notes = [], errors = [], inputs = [];
-    return file.arrayBuffer().then(function (buf) {
-      var entries;
-      try {
-        entries = Zip.listEntries(buf);
-      } catch (e) {
-        errors.push(file.name + ': ZIPとして読み込めませんでした: ' + e.message);
-        return { inputs: inputs, notes: notes, errors: errors };
-      }
+    var source;
+    try {
+      source = Zip.createBlobSource(file);
+    } catch (e) {
+      errors.push(file.name + ': 読み込みに失敗しました: ' + e.message);
+      return Promise.resolve({ inputs: inputs, notes: notes, errors: errors });
+    }
+    return Zip.listEntriesFromSource(source).then(function (entries) {
       var plan = Zip.planExtraction(entries, { alreadyPlannedBytes: budget.usedBytes });
       notes.push(file.name + ': 全' + entries.length + '件のエントリのうち対象 ' +
         plan.toExtract.length + '件を展開します（対象外 ' + plan.nonTargetCount +
-        '件は展開しませんでした）');
+        '件は読み込み・展開しませんでした）');
       plan.unsupported.forEach(function (u) {
         errors.push(file.name + ' / ' + u.entry.displayName + ': ' + u.reason);
       });
@@ -108,7 +109,7 @@
         chain = chain.then(function () {
           var remaining = Math.max(0, Zip.MAX_TOTAL_UNCOMPRESSED - budget.usedBytes);
           var maxBytes = Math.min(Zip.MAX_ENTRY_UNCOMPRESSED, remaining);
-          return Zip.extractEntry(buf, entry, inflateRawBrowser, { maxBytes: maxBytes }).then(function (bytes) {
+          return Zip.extractEntryFromSource(source, entry, inflateRawBrowser, { maxBytes: maxBytes }).then(function (bytes) {
             budget.usedBytes += bytes.byteLength;
             inputs.push({ name: entry.displayName, text: decodeText(bytes) });
           }).catch(function (e) {
@@ -118,7 +119,7 @@
       });
       return chain.then(function () { return { inputs: inputs, notes: notes, errors: errors }; });
     }).catch(function (e) {
-      errors.push(file.name + ': 読み込みに失敗しました: ' + e.message);
+      errors.push(file.name + ': ZIPとして読み込めませんでした: ' + e.message);
       return { inputs: inputs, notes: notes, errors: errors };
     });
   }
