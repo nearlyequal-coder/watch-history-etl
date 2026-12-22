@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Takeout整形MVP（仮）</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<main>
+  <h1>Takeout整形MVP（仮）</h1>
+  <p class="lead">
+    Google Takeout から書き出した YouTube / YouTube Music のファイルを、
+    このブラウザの中だけで読み込み、プレイリストCSVへタイトルを補完する試作品です。
+    ファイルがサーバーへ送信されることはありません。
+  </p>
+
+  <section class="card">
+    <h2>1. ファイルを選ぶ</h2>
+    <p>
+      未圧縮のファイル、またはZIPファイルを複数まとめて選べます（複数のZIPを同時に選ぶこともできます）。
+      対応形式は視聴履歴JSON、視聴履歴HTML、プレイリストCSV、Music library songs.csv です。
+      ファイルの種類は名前ではなく内容から推定します。
+    </p>
+    <p class="note">
+      ZIPを選んだ場合は、対象拡張子（.json / .csv / .html）のエントリだけを展開し、動画などの対象外ファイルは展開しません。
+      圧縮方式は stored（無圧縮）と deflate に対応します。展開後サイズの上限は1件あたり256MB、合計512MBです。
+      数百MB級ファイルのストリーミング処理は未実装です。
+      お使いのブラウザが DecompressionStream に対応していない場合は、deflate圧縮のエントリを展開できません。
+      その場合はZIPを解凍してから中のファイルを直接選んでください。
+    </p>
+    <input type="file" id="fileInput" multiple
+      accept=".json,.html,.htm,.csv,.zip,application/json,text/html,text/csv,application/zip">
+    <ul id="zipInfo"></ul>
+    <ul id="fileList"></ul>
+    <p id="fileErrors" class="error"></p>
+  </section>
+
+  <section class="card">
+    <h2>2. 測定結果</h2>
+    <div id="stats"><p>まだ処理していません。</p></div>
+  </section>
+
+  <section class="card">
+    <h2>3. ダウンロード</h2>
+    <button id="downloadEnriched" disabled>補完済みCSVをダウンロード</button>
+    <button id="downloadUnmatched" disabled>未補完ID一覧CSVをダウンロード</button>
+    <div id="preview"></div>
+  </section>
+
+  <footer>
+    <p>
+      このツールは Google LLC および YouTube と提携したものではなく、公式製品でもありません。
+      YouTube、Google Takeout は Google LLC の商標です。
+    </p>
+  </footer>
+</main>
+<script src="core.js"></script>
+<script src="zip.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
