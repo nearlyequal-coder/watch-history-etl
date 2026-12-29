@@ -205,7 +205,7 @@ check('HTML outer-cell parses header-cell (YTM), caption ads, deletedWithId, and
   assert.strictEqual(r.entries[2].title, '');
 });
 
-check('detectFileType rejects search-history JSON/HTML and archive_browser.html, accepts BOM JSON', () => {
+check('detectFileType classifies search-history JSON separately, rejects search HTML and archive_browser.html, accepts BOM JSON', () => {
   const searchJson = JSON.stringify([{
     header: 'YouTube',
     title: 'Searched for synthetic query',
@@ -214,7 +214,7 @@ check('detectFileType rejects search-history JSON/HTML and archive_browser.html,
   }]);
   const archiveHtml = '<!DOCTYPE html><html><body><h1>Google Takeout</h1><a href="YouTube/file.csv">file</a></body></html>';
   const searchHtml = '<div class="outer-cell"><div class="content-cell"><a href="https://www.youtube.com/results?search_query=cat">cat</a> を検索しました</div></div>';
-  assert.strictEqual(Core.detectFileType('search-history.json', searchJson), 'unknown');
+  assert.strictEqual(Core.detectFileType('search-history.json', searchJson), 'searchHistory');
   assert.strictEqual(Core.detectFileType('archive_browser.html', archiveHtml), 'unknown');
   assert.strictEqual(Core.detectFileType('search-history.html', searchHtml), 'unknown');
   const bomJson = '\ufeff' + histText;
@@ -265,6 +265,57 @@ check('buildDictionary backfills missing channel from later history entry for sa
     { videoId: 'AAAAAAAAAAA', title: 'Title A', channel: 'Channel A', isAd: false, deletedWithId: false, deletedWithoutId: false }
   ], []);
   assert.strictEqual(d.fromHistory['AAAAAAAAAAA'].channelOrArtist, 'Channel A');
+});
+
+/* --- search history exclusion + breakdown stats --- */
+const searchJson = JSON.stringify([
+  {
+    header: 'YouTube', title: '合成クエリ',
+    titleUrl: 'https://www.youtube.com/results?search_query=synthetic',
+    time: '2026-12-01T00:00:00.000Z', products: ['YouTube'],
+    activityControls: ['YouTube の検索履歴', 'YouTube の再生履歴']
+  },
+  {
+    header: 'YouTube', title: 'Watched Synthetic Cats Video',
+    titleUrl: 'https://www.youtube.com/watch?v=AAAAAAAAAAA',
+    time: '2026-12-02T00:00:00.000Z', products: ['YouTube'],
+    subtitles: [{ name: 'Synthetic Channel', url: 'https://www.youtube.com/channel/UCsynthetic' }],
+    activityControls: ['YouTube の再生履歴']
+  }
+]);
+check('pure search-history JSON is detected as searchHistory', () => {
+  const pure = JSON.stringify([JSON.parse(searchJson)[0]]);
+  assert.strictEqual(Core.detectFileType('search-history.json', pure), 'searchHistory');
+});
+check('mixed JSON is detected as historyJSON and search entries are excluded with a count', () => {
+  assert.strictEqual(Core.detectFileType('watch-history.json', searchJson), 'historyJSON');
+  const r = Core.parseHistoryJSON(searchJson);
+  assert.strictEqual(r.error, null);
+  assert.strictEqual(r.searchExcluded, 1);
+  assert.strictEqual(r.entries.length, 1);
+  assert.strictEqual(r.entries[0].videoId, 'AAAAAAAAAAA');
+});
+check('historyStats reports the coverage range', () => {
+  const r = Core.parseHistoryJSON(searchJson);
+  const s = Core.historyStats(r.entries);
+  assert.strictEqual(s.rangeFrom, '2026-12-02T00:00:00.000Z');
+  assert.strictEqual(s.rangeTo, '2026-12-02T00:00:00.000Z');
+});
+check('enrichPlaylists reports notInHistory and the in-range completion rate', () => {
+  const dict = Core.buildDictionary([
+    { videoId: 'AAAAAAAAAAA', title: 'Title A', channel: 'Channel A', time: '2026-12-02T00:00:00.000Z', isAd: false, deletedWithId: false, deletedWithoutId: false }
+  ], []);
+  const en = Core.enrichPlaylists([
+    { name: 'P', items: [
+      { videoId: 'AAAAAAAAAAA', addedAt: '2026-12-03T00:00:00+00:00' },
+      { videoId: 'ZZZZZZZZZZZ', addedAt: '2026-12-03T00:00:00+00:00' },
+      { videoId: 'YYYYYYYYYYY', addedAt: '2020-01-01T00:00:00+00:00' }
+    ] }
+  ], dict);
+  assert.strictEqual(en.stats.notInHistory, 2);
+  assert.strictEqual(en.stats.inRangeTotal, 2);
+  assert.strictEqual(en.stats.inRangeCompleted, 1);
+  assert.strictEqual(en.stats.inRangeRate, 0.5);
 });
 
 console.log('\nAll ' + passed + ' checks passed.');

@@ -235,6 +235,11 @@
     var data;
     try { data = JSON.parse(safeStr(text).replace(/^\ufeff/, '')); } catch (e) { return { entries: [], error: 'JSON parse failed: ' + e.message }; }
     if (!Array.isArray(data)) return { entries: [], error: 'watch history JSON is not an array' };
+    var searchExcluded = 0;
+    data = data.filter(function (raw) {
+      if (isSearchHistoryItem(raw)) { searchExcluded++; return false; }
+      return true;
+    });
     var entries = data.map(function (raw) {
       var entry = (raw && typeof raw === 'object') ? raw : {};
       var titleUrl = safeStr(entry.titleUrl) || null;
@@ -271,7 +276,7 @@
         deletedWithoutId: deletedWithoutId
       };
     });
-    return { entries: entries, error: null };
+    return { entries: entries, error: null, searchExcluded: searchExcluded };
   }
 
   /* ---------------- watch history: HTML (simple parser) ---------------- */
@@ -427,6 +432,22 @@
   }
 
   /* ---------------- file type detection by content ---------------- */
+  // Search-history entries share the watch-history JSON shape. Measured on a
+  // real export (2026-12-28, aggregate structure only): in the search-history
+  // file, most entries carry "YouTube の検索履歴" (search history) as their
+  // FIRST activityControls element and a search-results titleUrl, while watch
+  // entries carry the watch-history control first. Later activityControls
+  // elements overlap between the two files, so only the first one is a
+  // reliable signal, together with the results-URL shape.
+  function isSearchHistoryItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (Array.isArray(item.activityControls) && item.activityControls.length) {
+      if (/検索履歴|search history/i.test(safeStr(item.activityControls[0]))) return true;
+    }
+    if (/(?:youtube\.com\/results|music\.youtube\.com\/search)/i.test(safeStr(item.titleUrl))) return true;
+    return false;
+  }
+
   function looksLikeWatchHistoryItem(item) {
     if (!item || typeof item !== 'object') return false;
     if (item.titleUrl && extractVideoIdFromUrl(item.titleUrl)) return true;
@@ -449,9 +470,13 @@
       try {
         var d = JSON.parse(t);
         if (Array.isArray(d) && d.length) {
+          var hasWatch = false, hasSearch = false;
           for (var i = 0; i < d.length; i++) {
-            if (looksLikeWatchHistoryItem(d[i])) return 'historyJSON';
+            if (isSearchHistoryItem(d[i])) hasSearch = true;
+            else if (looksLikeWatchHistoryItem(d[i])) hasWatch = true;
           }
+          if (hasSearch && !hasWatch) return 'searchHistory';
+          if (hasWatch) return 'historyJSON';
         }
       } catch (e) { /* fall through */ }
       return 'unknown';
@@ -473,8 +498,15 @@
   // Dictionary excludes ads and deleted entries (their titles are not real).
   function buildDictionary(historyEntries, songs) {
     var fromHistory = {}, fromMusic = {};
+    var historyIds = {}, rangeFrom = null, rangeTo = null;
     (historyEntries || []).forEach(function (e) {
-      if (!e || !e.videoId || e.isAd || e.deletedWithId || e.deletedWithoutId) return;
+      if (!e) return;
+      if (e.videoId) historyIds[e.videoId] = true;
+      if (e.time) {
+        if (!rangeFrom || e.time < rangeFrom) rangeFrom = e.time;
+        if (!rangeTo || e.time > rangeTo) rangeTo = e.time;
+      }
+      if (!e.videoId || e.isAd || e.deletedWithId || e.deletedWithoutId) return;
       if (!e.title) return;
       if (!fromHistory[e.videoId]) {
         fromHistory[e.videoId] = { title: e.title, channelOrArtist: e.channel || '', watched: true };
@@ -488,19 +520,37 @@
         fromMusic[s.videoId] = { title: s.title, channelOrArtist: s.artist || '', watched: !!fromHistory[s.videoId] };
       }
     });
-    return { fromHistory: fromHistory, fromMusic: fromMusic };
+    return {
+      fromHistory: fromHistory, fromMusic: fromMusic,
+      historyIds: historyIds,
+      historyRange: { from: rangeFrom, to: rangeTo }
+    };
   }
 
   function enrichPlaylists(playlists, dict) {
     var rows = [], unmatched = [];
-    var stats = { total: 0, fromHistory: 0, fromMusic: 0, unmatched: 0 };
+    var stats = {
+      total: 0, fromHistory: 0, fromMusic: 0, unmatched: 0,
+      notInHistory: 0, inRangeTotal: 0, inRangeCompleted: 0, inRangeRate: 0
+    };
+    var rangeFromMs = dict.historyRange && dict.historyRange.from ? Date.parse(dict.historyRange.from) : NaN;
     (playlists || []).forEach(function (pl) {
       (pl.items || []).forEach(function (it) {
         stats.total++;
         var hit = null, source = '';
         if (dict.fromHistory[it.videoId]) { hit = dict.fromHistory[it.videoId]; source = 'history'; stats.fromHistory++; }
         else if (dict.fromMusic[it.videoId]) { hit = dict.fromMusic[it.videoId]; source = 'musicLibrary'; stats.fromMusic++; }
-        else stats.unmatched++;
+        else {
+          stats.unmatched++;
+          if (!dict.historyIds || !dict.historyIds[it.videoId]) stats.notInHistory++;
+        }
+        if (!isNaN(rangeFromMs) && it.addedAt) {
+          var addedMs = Date.parse(it.addedAt);
+          if (!isNaN(addedMs) && addedMs >= rangeFromMs) {
+            stats.inRangeTotal++;
+            if (hit) stats.inRangeCompleted++;
+          }
+        }
         var row = {
           playlist: pl.name, videoId: it.videoId, addedAt: it.addedAt || '',
           title: hit ? hit.title : '', channelOrArtist: hit ? hit.channelOrArtist : '',
@@ -511,13 +561,21 @@
       });
     });
     stats.completionRate = stats.total ? (stats.fromHistory + stats.fromMusic) / stats.total : 0;
+    stats.inRangeRate = stats.inRangeTotal ? stats.inRangeCompleted / stats.inRangeTotal : 0;
     return { rows: rows, unmatched: unmatched, stats: stats };
   }
 
   function historyStats(entries) {
-    var s = { total: 0, adsExcluded: 0, video: 0, music: 0, unknown: 0, deletedWithId: 0, deletedWithoutId: 0 };
+    var s = {
+      total: 0, adsExcluded: 0, video: 0, music: 0, unknown: 0,
+      deletedWithId: 0, deletedWithoutId: 0, rangeFrom: null, rangeTo: null
+    };
     (entries || []).forEach(function (e) {
       s.total++;
+      if (e.time) {
+        if (!s.rangeFrom || e.time < s.rangeFrom) s.rangeFrom = e.time;
+        if (!s.rangeTo || e.time > s.rangeTo) s.rangeTo = e.time;
+      }
       if (e.isAd) { s.adsExcluded++; return; }
       if (e.deletedWithId) s.deletedWithId++;
       if (e.deletedWithoutId) s.deletedWithoutId++;
@@ -547,6 +605,7 @@
   var api = {
     VIDEO_ID_RE: VIDEO_ID_RE,
     isVideoId: isVideoId,
+    isSearchHistoryItem: isSearchHistoryItem,
     parseCSV: parseCSV,
     toCSV: toCSV,
     detectVideoIdColumn: detectVideoIdColumn,
