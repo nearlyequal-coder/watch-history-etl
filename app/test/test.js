@@ -121,6 +121,14 @@ check('enriched CSV escapes titles containing commas', () => {
   const csv = Core.enrichedToCSV(enriched);
   assert.ok(csv.includes('"Synthetic Song, Delta Version"'));
 });
+check('enriched CSV neutralizes titles starting with formula characters', () => {
+  const e2 = Core.enrichPlaylists(
+    [{ name: 'p', items: [{ videoId: 'ZZZZZZZZZZZ', addedAt: '' }] }],
+    { fromHistory: { ZZZZZZZZZZZ: { title: '=2+5', channel: 'Ch', kind: 'youtube' } }, fromMusic: {} });
+  const csv = Core.enrichedToCSV(e2);
+  assert.ok(csv.includes("'=2+5"));
+  assert.ok(!csv.includes(',=2+5'));
+});
 
 /* --- edge cases: locale, HTML/JSON parity, deleted/private, CSV variations --- */
 check('japanese suffix without space or with full-width space is stripped', () => {

@@ -1,5 +1,5 @@
 /*
- * Takeout整形MVP (仮) - core logic
+ * Watch History ETL - core logic
  * Shared by the browser app (window.TakeoutCore) and Node tests (module.exports).
  * No network access, no external dependencies. Null-safe throughout.
  */
@@ -62,6 +62,9 @@
 
   function csvEscape(v) {
     var s = safeStr(v);
+    // Spreadsheet formula-injection guard: a cell starting with =, +, - or @
+    // can be interpreted as a formula when opened in Excel etc.
+    if (/^[=+\-@\t]/.test(s)) s = "'" + s;
     if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
     return s;
   }
