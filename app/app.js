@@ -133,6 +133,7 @@
     var started = Date.now();
     var totalSize = files.reduce(function (n, f) { return n + f.size; }, 0);
     var historyEntries = [], songs = [], playlists = [], errors = [], kinds = [], zipNotes = [];
+    var searchExcludedTotal = 0, searchHistoryFiles = 0;
     var zipBudget = { usedBytes: 0 };
 
     // First turn every selected file (plain or .zip) into text inputs.
@@ -162,7 +163,18 @@
         kinds.push(input.name + ' → ' + type);
         if (type === 'historyJSON') {
           var r = Core.parseHistoryJSON(text);
-          if (r.error) errors.push(input.name + ': ' + r.error); else historyEntries = historyEntries.concat(r.entries);
+          if (r.error) errors.push(input.name + ': ' + r.error);
+          else {
+            historyEntries = historyEntries.concat(r.entries);
+            searchExcludedTotal += r.searchExcluded || 0;
+          }
+        } else if (type === 'searchHistory') {
+          searchHistoryFiles++;
+          var rs = Core.parseHistoryJSON(text);
+          if (!rs.error) {
+            historyEntries = historyEntries.concat(rs.entries);
+            searchExcludedTotal += rs.searchExcluded || 0;
+          }
         } else if (type === 'historyHTML') {
           historyEntries = historyEntries.concat(Core.parseHistoryHTML(text).entries);
         } else if (type === 'musicLibrary') {
@@ -201,6 +213,8 @@
         '<tr><th>入力ファイル合計サイズ</th><td>' + totalSize.toLocaleString() + ' bytes</td></tr>' +
         '<tr><th>処理時間</th><td>' + elapsed.toLocaleString() + ' ms</td></tr>' +
         '<tr><th>視聴履歴の総件数</th><td>' + hs.total + '</td></tr>' +
+        (hs.rangeFrom ? '<tr><th>視聴履歴のカバー期間</th><td>' + esc(hs.rangeFrom.slice(0, 10)) + ' 〜 ' + esc(hs.rangeTo.slice(0, 10)) + '</td></tr>' : '') +
+        (searchExcludedTotal ? '<tr><th>検索履歴として対象外にした件数</th><td>' + searchExcludedTotal + '</td></tr>' : '') +
         '<tr><th>広告として除外した件数</th><td>' + hs.adsExcluded + '</td></tr>' +
         '<tr><th>YouTube と判定した件数</th><td>' + hs.video + '</td></tr>' +
         '<tr><th>YouTube Music と判定した件数</th><td>' + hs.music + '</td></tr>' +
@@ -212,7 +226,9 @@
         '<tr><th>視聴履歴から補完</th><td>' + s.fromHistory + '</td></tr>' +
         '<tr><th>Music library から補完</th><td>' + s.fromMusic + '</td></tr>' +
         '<tr><th>補完できなかった件数</th><td>' + s.unmatched + '</td></tr>' +
+        '<tr><th>補完できなかった内訳（視聴履歴に存在しない）</th><td>' + s.notInHistory + '</td></tr>' +
         '<tr><th>補完率</th><td>' + pct + '</td></tr>' +
+        (s.inRangeTotal ? '<tr><th>期間内の補完率（追加日が履歴の期間内）</th><td>' + (s.inRangeRate * 100).toFixed(1) + '%（' + s.inRangeCompleted + ' / ' + s.inRangeTotal + '）</td></tr>' : '') +
         '</table>';
 
       btnEnriched.disabled = !s.total;
