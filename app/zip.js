@@ -1,5 +1,5 @@
 /*
- * Takeout整形MVP (仮) - minimal ZIP reader
+ * Watch History ETL - minimal ZIP reader
  * Shared by the browser app (window.TakeoutZip) and Node tests (module.exports).
  *
  * No external dependencies and no network access. Entry listing, target

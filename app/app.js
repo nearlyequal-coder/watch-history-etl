@@ -1,4 +1,4 @@
-/* Browser UI for Takeout整形MVP (仮). All processing is local; no network calls. */
+/* Browser UI for Watch History ETL. All processing is local; no network calls. */
 (function () {
   'use strict';
   var Core = window.TakeoutCore;

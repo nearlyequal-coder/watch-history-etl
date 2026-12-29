@@ -1,4 +1,4 @@
-# Takeout整形MVP（仮）
+# Watch History ETL — 視聴履歴データ整形ツール
 
 Google Takeout から書き出した YouTube / YouTube Music のファイルを、ブラウザの中だけで読み込み、動画IDだけが並んだプレイリストCSVへタイトルを補完する試作品（v0.2）です。仮称であり、製品名は決まっていません。
 
