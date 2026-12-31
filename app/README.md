@@ -1,12 +1,13 @@
 # Watch History ETL — 視聴履歴データ整形ツール
 
-Google Takeout から書き出した YouTube / YouTube Music のファイルを、ブラウザの中だけで読み込み、動画IDだけが並んだプレイリストCSVへタイトルを補完する試作品（v0.2）です。仮称であり、製品名は決まっていません。
+Google Takeout から書き出した YouTube / YouTube Music のファイルを、ブラウザの中だけで読み込み、動画IDだけが並んだプレイリストCSVへタイトルを補完する試作品（v0.2）です。
 
 ## ローカル完結について
 
 - 処理はすべて利用者のブラウザ内で行います。ファイルがサーバーへ送信されることはありません。
 - 外部ライブラリやCDNは使っていません。`index.html`、`style.css`、`core.js`、`zip.js`、`app.js` の5ファイルだけで動きます。ZIPの展開にはブラウザ標準の `DecompressionStream` だけを使います。
 - 確認方法: ブラウザの開発者ツールのネットワークタブを開いたまま処理すると、外部への通信が発生しないことを確認できます。
+- 注意事項・免責とライセンスは、リポジトリ直下の [README.md](../README.md) と [LICENSE](../LICENSE) を参照してください。
 
 ## 使い方
 
@@ -27,8 +28,8 @@ Google Takeout から書き出した YouTube / YouTube Music のファイルを�
 - 視聴履歴HTML（日本語の再生履歴）の簡易パース
 - プレイリストCSVの列推定（ヘッダー名に依存せず、11文字の動画ID列と日時列を内容から推定）
 - Music library songs.csv の読み込み
-- YouTube / YouTube Music の分離（header、music.youtube.com ドメイン、チャンネル名末尾の「 - Topic」の組み合わせ）
-- 広告レコード（From Google Ads）の既定での除外と件数表示
+- YouTube / YouTube Music の分離（header、music.youtube.com ドメイン、チャンネル名末尾の「 - Topic」/「 - トピック」の組み合わせ）
+- 広告レコード（From Google Ads / Google 広告）の既定での除外と件数表示
 - 削除動画の2パターン（IDは残るがタイトルがURL直書きのもの、URL自体が消えたもの）を分けた集計
 - 視聴履歴と Music library songs.csv から作った辞書による、プレイリストへのタイトル補完
 
@@ -48,7 +49,7 @@ Google Takeout から書き出した YouTube / YouTube Music のファイルを�
 
 ## テスト
 
-パーサーと突合ロジックのテストが `test/test.js` に、ZIP読み込みのテストが `test/test-zip.js` にあります。どちらも合成サンプルデータだけを使います。
+パーサーと突合ロジックのテストが `test/test.js` に、ZIP読み込みのテストが `test/test-zip.js` にあります。どちらも合成サンプルデータだけを使います。下記のコマンドは、このフォルダ（`app/`）の中で実行する場合の表記です。リポジトリ直下では `node app/test/run-all.js` を実行してください。
 
 ```
 node test/run-all.js          # フィクスチャ生成を含めて全テストを一括実行

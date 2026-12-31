@@ -1,5 +1,13 @@
 # 配布用パッケージ（生成物）
 takeout-mvp-v0.2.zip
+takeout-*.zip
+
+# macOS のメタファイル
+.DS_Store
+
+# 本ツールの出力CSV（実データが入るため）
+enriched-playlists.csv
+unmatched-ids.csv
 
 # テスト用ZIPフィクスチャ（app/test/make-fixture.js で生成）
 app/test/fixtures/
